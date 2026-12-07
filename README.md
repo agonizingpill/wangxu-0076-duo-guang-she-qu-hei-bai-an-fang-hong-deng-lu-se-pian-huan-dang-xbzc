@@ -29,6 +29,37 @@ docker compose exec -T backend python -m scripts.seed_demo
 
 读 `GET /darkrooms/RED-HALL`。 用 `POST /filter-trials` 开案，在试验子路径 `/photometer`、`/fog-model`、`/paper-exposure` 和 `/replacement` 依次提交，或读取 `GET /jobs/{id}`、`GET /filter-trials/{code}`。
 
+## 两班暗房分片与晚到测光撤分（030）
+
+两间暗房同时上课时，分片轮次 `allocation_rounds` 一次接收各班的本房、本批相纸和候选滤片预测。每条有效边使用保守合格线 `predicted_fog + training_rmse <= 0.050`；余量为 `0.050 - (预测增雾 + RMSE)`。规划器先最大化开课班数（每班至多一片、同一序号全局至多给一个班），再在最大覆盖匹配中按班级人数加权最大化增雾余量，因此“小班只有争抢片合格、大班另有一片刚过线”时，结果固定为争抢片给小班、刚过线的替代片给大班。
+
+- `POST /filter-allocations`（别名 `POST /filter-allocation-rounds`、`POST /allocations`，operator/admin）提交整轮：
+  ```json
+  {
+    "code": "ALLOC-20261207-01",
+    "idempotency_key": "lesson-01",
+    "requests": [
+      {"room": "RED-BIG", "class_name": "大班", "class_size": 40,
+       "paper_batch": "FB-A46",
+       "candidates": [
+         {"serial": "R-SHARED", "predicted_fog": 0.020, "training_rmse": 0.005},
+         {"serial": "R-BIG-ALT", "predicted_fog": 0.0485, "training_rmse": 0.001}
+       ]},
+      {"room": "RED-SMALL", "class_name": "小班", "class_size": 20,
+       "paper_batch": "RC-J08",
+       "candidates": [
+         {"serial": "R-SHARED", "predicted_fog": 0.025, "training_rmse": 0.005},
+         {"serial": "R-SMALL-BAD", "predicted_fog": 0.049, "training_rmse": 0.002}
+       ]}
+    ]
+  }
+  ```
+  候选也可直接交三通道读数与分钟数（服务按该批相纸类历史运行同一套 PCR），或交 `job_id` / `trial_code` 引用已成功的模型预测；只给 `serial` 而无有效证据时，查询会返回 `no_effective_prediction`。
+- `GET /filter-allocations/{code}`（同样支持 `/filter-allocation/{code}`、`/filter-allocation-rounds/{code}`、`/allocation-rounds/{code}`、`/allocations/{code}`，以及按暗房查最新轮次 `GET /darkrooms/{room}/allocation`）返回 `allocations[].serial`、`status`、`margin`、`recheck_required`，以及 `missing[]` 的 `reason_code` / `reason` / 候选明细；`requests[].candidates` 保留每个序号的当前预测、是否合格和被顶掉的历史快照。列表接口支持 `?room=<room>` 过滤。
+- 两班也可先建轮次后分别 `POST /filter-allocations/{code}/requests`。所有分片写操作使用全局事务咨询锁，分配表上还有“每请求一个有效分片”和“每序号一个有效分片”的部分唯一索引；并发提交不会把同一序号交给两个班。后到请求会撤回所有尚未领取（`status=allocated`）的临时分片并按当前证据重分；已领取分片（`status=claimed`）保持锁定。
+- 晚到测光记录走 `POST /filter-allocations/{code}/meter-readings`（别名 `/photometer`），body 至少含 `serial`、`room` 或 `request_id`、三通道和分钟数。新记录顶掉同请求同序号的旧快照：未领取的分片撤回并重新匹配；已领取的分片仍留原班，置 `recheck_required=true`，响应动作为 `claimed_kept_original_class_awaiting_retest`。`purpose="retest"` 的复测若保守预测合格，会清除待复测标记。
+- 领取分片用 `POST /filter-allocations/{code}/claims`，可按 `assignment_id`、`serial`、`request_id/request_code` 或 `all_active=true`；也可直接 `POST /filter-allocations/{code}/claims/{assignment_id}`。viewer 可查分片，但提交、测光和领取需要 operator/admin。
+
 | 技术 | 用途 |
 |---|---|
 | Python 3.12 / FastAPI | 资产、相纸和换装接口 |
@@ -56,13 +87,19 @@ docker compose exec -T backend python -m scripts.seed_demo
 │   ├── domain/                    暗房灯框、滤片标定、相纸试照及换档签收
 │   │   ├── routes.py              业务 API 的路由入口
 │   │   ├── filter_calibration.py  提交相纸起雾预测，复核试照证据后签发换档
+│   │   ├── allocation_planner.py  两班分片的最大覆盖、人数加权余量匹配与缺片原因
+│   │   ├── allocation_contracts.py  分片提交、晚到测光与领取输入
+│   │   ├── filter_allocation.py    分片轮次、预测快照、并发锁、撤回重分和领取状态
+│   │   ├── allocation_routes.py   `/filter-allocations` 等分片接口
 │   │   ├── principal_response.py  用主成分回归估计相纸起雾程度
 │   │   ├── exposure_trials.py     管理相纸批次和对照试照
 │   │   ├── installation.py        核对已用滤片、候选滤片及实体灯框的兼容性
 │   │   ├── tasks.py               为 worker 注册本项目的异步任务
 │   │   └── seed.py                准备业务演示数据
-│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖暗房器材、滤片曝光与换装凭证
-│   │   └── 001_core.sql           创建账号、审计事件和任务队列表
+│   ├── tests/                     分片规划纯函数测试与真实 PostgreSQL API/并发集成测试
+│   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖暗房器材、滤片曝光、换装凭证与分片
+│   │   ├── 001_core.sql           创建账号、审计事件和任务队列表
+│   │   └── 030_filter_allocation.sql 创建分片轮次、请求、预测快照、领取与事件表
 │   └── scripts/                   演示环境初始化命令
 │       └── seed_demo.py           初始化演示账号并导入业务样例
 ├── gateway/                       Nginx 网关配置
